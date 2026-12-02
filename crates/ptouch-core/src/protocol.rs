@@ -283,6 +283,21 @@ pub struct JobOptions {
     pub more_pages: bool,
     /// Leading feed in dots (`ESC i d`). `None` omits the command.
     pub margin_dots: Option<u16>,
+    /// Send auto-cut (`ESC i M`) even when the model has no precut flag.
+    ///
+    /// Printers such as the PT-D600 otherwise feed the head-to-cutter distance,
+    /// about 24 mm, in front of every cut label.
+    pub force_precut: bool,
+}
+
+/// How much blank tape to feed before the raster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeadingFeed {
+    /// The 2 mm minimum, except on models that already own `ESC i d`.
+    #[default]
+    Minimum,
+    /// Exact `ESC i d` value. `None` omits the command.
+    Dots(Option<u16>),
 }
 
 /// Minimum leading feed from the PT-H500/P700/E500 raster reference: 2 mm.
@@ -292,6 +307,17 @@ pub struct JobOptions {
 pub fn minimum_feed_margin_dots(dpi: u16) -> u16 {
     let dots = (f64::from(dpi) * 2.0 / 25.4).round() as u16;
     dots.max(14)
+}
+
+/// Leading feed for a user-chosen separation.
+///
+/// Zero millimetres omits `ESC i d`. One millimetre is 7 dots at 180 dpi.
+pub fn separation_margin_dots(mm: f64, dpi: u16) -> Option<u16> {
+    if mm <= 0.0 || !mm.is_finite() || dpi == 0 {
+        return None;
+    }
+    let dots = (mm * f64::from(dpi) / 25.4).round() as u16;
+    Some(dots.max(1))
 }
 
 /// Build the complete command stream for one print job.
@@ -348,7 +374,7 @@ pub fn build_print_job(lines: &[Vec<u8>], flags: DeviceFlags, opts: &JobOptions)
         job.push(cmd_d460bt_magic());
     }
 
-    if flags.contains(DeviceFlags::HAS_PRECUT) && opts.precut {
+    if opts.force_precut || (flags.contains(DeviceFlags::HAS_PRECUT) && opts.precut) {
         job.push(cmd_precut(true));
     }
 
@@ -738,6 +764,27 @@ mod tests {
     fn minimum_feed_margin_is_two_millimetres() {
         assert_eq!(minimum_feed_margin_dots(180), 14);
         assert_eq!(minimum_feed_margin_dots(360), 28);
+    }
+
+    #[test]
+    fn one_millimetre_separation_sets_margin_and_auto_cut() {
+        assert_eq!(separation_margin_dots(1.0, 180), Some(7));
+        assert_eq!(separation_margin_dots(0.0, 180), None);
+        let lines = vec![vec![0xAA]];
+        let opts = JobOptions {
+            margin_dots: Some(7),
+            force_precut: true,
+            ..JobOptions::default()
+        };
+        let job = build_print_job(&lines, DeviceFlags::RASTER_PACKBITS, &opts);
+        assert!(
+            job.iter()
+                .any(|chunk| chunk.as_slice() == [0x1B, 0x69, 0x64, 0x07, 0x00])
+        );
+        assert!(
+            job.iter()
+                .any(|chunk| chunk.as_slice() == [0x1B, 0x69, 0x4D, 0x40])
+        );
     }
 
     #[test]

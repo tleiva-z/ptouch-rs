@@ -232,8 +232,8 @@ impl PtouchDevice {
     }
     /// Print each slice as its own page.
     ///
-    /// `cut_between` ejects and cuts after every page. Otherwise only the last
-    /// page is cut, and earlier pages stay on the same strip.
+    /// `cut_between` turns on auto-cut and form-feeds between pages, so the cut
+    /// falls at the end of each label. Otherwise only the last page is cut.
     pub fn print_pages(
         &mut self,
         pages: &[&[Vec<u8>]],
@@ -241,9 +241,10 @@ impl PtouchDevice {
         precut: bool,
         quality: protocol::PrintQuality,
         cut_between: bool,
+        leading: protocol::LeadingFeed,
     ) -> Result<()> {
         self.session
-            .print_pages(pages, chain_print, precut, quality, cut_between)
+            .print_pages(pages, chain_print, precut, quality, cut_between, leading)
     }
     /// Feed tape forward and cut.
     pub fn feed_and_cut(&mut self) -> Result<()> {

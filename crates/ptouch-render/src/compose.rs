@@ -3,8 +3,8 @@
 
 //! Image composition helpers for label building.
 //!
-//! Provides cut marks, the flag fold line, padding, and horizontal
-//! concatenation of bitmaps.
+//! Provides cut marks, the cut preview line, the flag fold line, padding, and
+//! horizontal concatenation of bitmaps.
 
 use crate::bitmap::LabelBitmap;
 
@@ -30,6 +30,20 @@ pub fn cutmark(print_width: u32) -> LabelBitmap {
         y += 6;
     }
 
+    bmp
+}
+
+/// One-pixel solid line across the tape, showing where the printer will cut.
+///
+/// Only the preview draws it. Print jobs are split at the cut and never
+/// contain it.
+///
+/// - `print_width`: height of the tape in pixels (bitmap height)
+pub fn cut_line(print_width: u32) -> LabelBitmap {
+    let mut bmp = LabelBitmap::new(1, print_width);
+    for y in 0..print_width {
+        bmp.set_pixel(0, y, true);
+    }
     bmp
 }
 
@@ -106,6 +120,14 @@ mod tests {
         assert!(!cm.get_pixel(4, 0));
         assert!(!cm.get_pixel(6, 0));
         assert!(!cm.get_pixel(8, 0));
+    }
+
+    #[test]
+    fn test_cut_line_is_one_solid_pixel_column() {
+        let line = cut_line(6);
+        assert_eq!(line.width(), 1);
+        assert_eq!(line.height(), 6);
+        assert!((0..6).all(|y| line.get_pixel(0, y)));
     }
 
     #[test]

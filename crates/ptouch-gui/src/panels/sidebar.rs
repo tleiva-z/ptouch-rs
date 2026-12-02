@@ -8,17 +8,22 @@ use log::info;
 use ptouch_core::protocol::PrintQuality;
 use ptouch_core::tape;
 
-use super::cables;
-use crate::state::{AppState, PrinterCommand};
+use super::{cables, plain_table};
+use crate::state::{AppMode, AppState, PrinterCommand};
 
 /// Render the left sidebar.
 pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
     egui::ScrollArea::vertical().show(ui, |ui| {
+        show_mode_section(ui, state);
+        ui.separator();
         show_printer_section(ui, state);
         ui.separator();
         show_tape_section(ui, state);
         ui.separator();
-        cables::show_cables(ui, state);
+        match state.mode {
+            AppMode::Normal => plain_table::show_plain_table(ui, state),
+            AppMode::Cable => cables::show_cables(ui, state),
+        }
         ui.separator();
         show_print_options(ui, state);
         ui.separator();
@@ -26,6 +31,24 @@ pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
         ui.separator();
         show_elements_section(ui, state);
     });
+}
+
+/// Normal / cable mode selector. Switching keeps the current elements.
+fn show_mode_section(ui: &mut egui::Ui, state: &mut AppState) {
+    ui.heading("Modo");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.mode, AppMode::Normal, "Normal");
+        ui.selectable_value(&mut state.mode, AppMode::Cable, "Cable");
+    });
+    match state.mode {
+        AppMode::Normal => {
+            ui.label("Etiquetas libres o desde una tabla.");
+        }
+        AppMode::Cable => {
+            ui.label("Banderas y envolventes para cables.");
+        }
+    }
 }
 
 /// Printer connection section.

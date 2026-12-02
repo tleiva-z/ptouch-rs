@@ -5,6 +5,7 @@
 
 pub mod cables;
 pub mod canvas;
+pub mod plain_table;
 pub mod properties;
 pub mod sidebar;
 pub mod status_bar;

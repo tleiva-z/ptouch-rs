@@ -21,7 +21,7 @@ use ptouch_core::BluetoothDevice;
 use ptouch_core::PrinterStatus;
 use ptouch_core::device::{self, DeviceFlags, DeviceInfo};
 use ptouch_core::error::PtouchError;
-use ptouch_core::protocol::PrintQuality;
+use ptouch_core::protocol::{LeadingFeed, PrintQuality};
 use ptouch_core::tape;
 use ptouch_core::transport::PtouchDevice;
 
@@ -370,7 +370,14 @@ impl CliDevice {
         precut: bool,
         quality: PrintQuality,
     ) -> Result<(), PtouchError> {
-        self.print_pages(&[lines], chain_print, precut, quality, false)
+        self.print_pages(
+            &[lines],
+            chain_print,
+            precut,
+            quality,
+            false,
+            LeadingFeed::Minimum,
+        )
     }
 
     fn print_pages(
@@ -380,10 +387,11 @@ impl CliDevice {
         precut: bool,
         quality: PrintQuality,
         cut_between: bool,
+        leading: LeadingFeed,
     ) -> Result<(), PtouchError> {
         match self {
             Self::Usb(device) => {
-                device.print_pages(pages, chain_print, precut, quality, cut_between)
+                device.print_pages(pages, chain_print, precut, quality, cut_between, leading)
             }
             #[cfg(target_os = "macos")]
             Self::Bluetooth(device) => {
@@ -1241,6 +1249,8 @@ fn execute_cable(args: CableArgs) -> Result<(), Box<dyn std::error::Error>> {
         &label.font,
         &mut renderer,
         line_heights,
+        None,
+        0.0,
     )?;
     let bitmap = document::render_elements(&elements, tape_px, &label.font, 0, &mut renderer)?
         .ok_or("la etiqueta de cable salió vacía")?;
@@ -1283,7 +1293,14 @@ fn execute_cable(args: CableArgs) -> Result<(), Box<dyn std::error::Error>> {
         let is_last = copy + 1 == copies;
         // Intermediate copies stay chained. The last copy cuts unless asked not to.
         let chain = label.chain || !is_last;
-        dev.print_pages(&page_refs, chain, false, PrintQuality::Standard, false)?;
+        dev.print_pages(
+            &page_refs,
+            chain,
+            false,
+            PrintQuality::Standard,
+            false,
+            LeadingFeed::Minimum,
+        )?;
     }
     println!(
         "Impresas {copies} copias ({length_mm:.1} mm de cinta cada una, {} etiqueta(s))",

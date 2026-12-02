@@ -439,6 +439,42 @@ pub fn wrap_elements(text: &str, text_width_px: u32, span_px: u32) -> Vec<LabelE
     wrap_with(&text_element(text, 0.0), text_width_px, span_px)
 }
 
+/// What goes between two consecutive plain labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LabelSeparator {
+    /// A dashed line printed on the tape, cut by hand.
+    Mark,
+    /// A real cut by the printer.
+    #[default]
+    Cut,
+}
+
+/// Turn table labels into plain text labels, one text element per label.
+///
+/// Each label may have up to [`MAX_CABLE_LINES`] lines joined with `|`; they
+/// become one multi-line text that fits the tape. `separator` goes between
+/// labels, never before the first or after the last.
+pub fn plain_label_elements(
+    labels: &[String],
+    separator: LabelSeparator,
+) -> Result<Vec<LabelElement>> {
+    if labels.is_empty() {
+        return Err(RenderError::Layout("no hay etiquetas para generar".into()));
+    }
+    let mut out = Vec::with_capacity(labels.len() * 2);
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            out.push(match separator {
+                LabelSeparator::Mark => LabelElement::CutMark,
+                LabelSeparator::Cut => LabelElement::Cut,
+            });
+        }
+        let lines = split_cable_lines(label)?;
+        out.push(text_element(&lines.join("\n"), 0.0));
+    }
+    Ok(out)
+}
+
 /// Concatenate labels and insert a cut mark between them.
 pub fn join_with_cutmarks(labels: Vec<Vec<LabelElement>>) -> Vec<LabelElement> {
     let mut out = Vec::new();
@@ -507,6 +543,10 @@ pub fn layout_labels(
 ///
 /// `line_heights` is the pixel height of each line. `None` shares the tape
 /// height equally. When it is set, every label must have that many `|` fields.
+/// `font_size` is the point size. `None` fits the text to the line height.
+/// `separation_mm` is blank tape before the first text and after the second,
+/// on each side of the cut.
+#[allow(clippy::too_many_arguments)]
 pub fn layout_rendered(
     texts: &[String],
     style: CableStyle,
@@ -515,6 +555,8 @@ pub fn layout_rendered(
     font_name: &str,
     renderer: &mut TextRenderer,
     line_heights: Option<&[u32]>,
+    font_size: Option<f32>,
+    separation_mm: f64,
 ) -> Result<Vec<LabelElement>> {
     if tape_width_px == 0 {
         return Err(RenderError::Text(
@@ -538,11 +580,21 @@ pub fn layout_rendered(
                     lines.len()
                 )));
             }
-            let bitmap = render_stacked(renderer, &lines, heights, tape_width_px, font_name)?;
+            let bitmap = render_stacked(
+                renderer,
+                &lines,
+                heights,
+                tape_width_px,
+                font_name,
+                font_size,
+            )?;
             let element = image_element(&bitmap)?;
             labels.push(layout_block(&element, bitmap.width(), style, dpi)?);
         }
-        return Ok(join_with_cutmarks(labels));
+        return Ok(with_separation(
+            join_with_cutmarks(labels),
+            mm_to_px(separation_mm, dpi),
+        ));
     }
 
     let mut normalized = Vec::with_capacity(texts.len());
@@ -551,9 +603,45 @@ pub fn layout_rendered(
     }
     let mut widths = Vec::with_capacity(normalized.len());
     for text in &normalized {
-        widths.push(measure_text(renderer, text, tape_width_px, font_name)?);
+        widths.push(measure_text(
+            renderer,
+            text,
+            tape_width_px,
+            font_name,
+            font_size,
+        )?);
     }
-    layout_labels(&normalized, style, dpi, &widths)
+    let mut elements = layout_labels(&normalized, style, dpi, &widths)?;
+    assign_font_size(&mut elements, font_size);
+    Ok(with_separation(elements, mm_to_px(separation_mm, dpi)))
+}
+
+/// Blank tape before the first text and after the second, then the cut.
+fn with_separation(elements: Vec<LabelElement>, separation_px: u32) -> Vec<LabelElement> {
+    if separation_px == 0 {
+        return elements;
+    }
+    let mut labels = Vec::new();
+    let mut current = Vec::new();
+    for element in elements {
+        if matches!(element, LabelElement::CutMark) {
+            labels.push(std::mem::take(&mut current));
+            continue;
+        }
+        current.push(element);
+    }
+    labels.push(current);
+    let padded = labels
+        .into_iter()
+        .map(|label| {
+            let mut out = Vec::new();
+            push_pad(&mut out, separation_px);
+            out.extend(label);
+            push_pad(&mut out, separation_px);
+            out
+        })
+        .collect();
+    join_with_cutmarks(padded)
 }
 
 fn measure_text(
@@ -561,12 +649,33 @@ fn measure_text(
     text: &str,
     tape_width_px: u32,
     font_name: &str,
+    font_size: Option<f32>,
 ) -> Result<u32> {
     let lines: Vec<&str> = text.lines().collect();
     let lines = if lines.is_empty() { vec![text] } else { lines };
-    let bitmap =
-        renderer.render_text(&lines, tape_width_px, font_name, None, 0, TextAlign::Center)?;
+    let bitmap = renderer.render_text(
+        &lines,
+        tape_width_px,
+        font_name,
+        font_size,
+        0,
+        TextAlign::Center,
+    )?;
     Ok(bitmap.width())
+}
+
+fn assign_font_size(elements: &mut [LabelElement], font_size: Option<f32>) {
+    let Some(size) = font_size else {
+        return;
+    };
+    for element in elements {
+        if let LabelElement::Text {
+            font_size: slot, ..
+        } = element
+        {
+            *slot = Some(size);
+        }
+    }
 }
 
 fn flag_with(
@@ -642,6 +751,7 @@ fn render_stacked(
     heights: &[u32],
     tape_width_px: u32,
     font_name: &str,
+    font_size: Option<f32>,
 ) -> Result<LabelBitmap> {
     let mut bands = Vec::with_capacity(lines.len());
     for (line, height) in lines.iter().zip(heights) {
@@ -649,7 +759,7 @@ fn render_stacked(
             &[line.as_str()],
             *height,
             font_name,
-            None,
+            font_size,
             0,
             TextAlign::Center,
         )?);
@@ -693,7 +803,10 @@ fn with_rotation(block: &LabelElement, rotation: f32) -> LabelElement {
         | LabelElement::Image {
             rotation: angle, ..
         } => *angle = rotation,
-        LabelElement::CutMark | LabelElement::FoldMark | LabelElement::Padding { .. } => {}
+        LabelElement::CutMark
+        | LabelElement::Cut
+        | LabelElement::FoldMark
+        | LabelElement::Padding { .. } => {}
     }
     block
 }
@@ -927,6 +1040,35 @@ mod tests {
     }
 
     #[test]
+    fn plain_labels_are_separated_by_a_mark_or_a_cut() {
+        let labels = vec!["A1|ADDR: 1".to_string(), "B2".to_string(), "C3".to_string()];
+
+        let cut = plain_label_elements(&labels, LabelSeparator::Cut).unwrap();
+        assert_eq!(cut.len(), 5);
+        assert!(matches!(
+            &cut[0],
+            LabelElement::Text { content, rotation, .. }
+                if content == "A1\nADDR: 1" && *rotation == 0.0
+        ));
+        assert!(matches!(cut[1], LabelElement::Cut));
+        assert!(matches!(cut[3], LabelElement::Cut));
+        assert!(matches!(cut[4], LabelElement::Text { .. }));
+
+        let mark = plain_label_elements(&labels, LabelSeparator::Mark).unwrap();
+        assert!(matches!(mark[1], LabelElement::CutMark));
+        assert!(!mark.iter().any(|e| matches!(e, LabelElement::Cut)));
+
+        let one = plain_label_elements(&labels[1..2], LabelSeparator::Cut).unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn plain_labels_reject_empty_and_four_lines() {
+        assert!(plain_label_elements(&[], LabelSeparator::Cut).is_err());
+        assert!(plain_label_elements(&["a|b|c|d".to_string()], LabelSeparator::Cut).is_err());
+    }
+
+    #[test]
     fn at_most_three_lines_and_equal_join() {
         assert!(split_cable_lines("a|b|c|d").is_err());
         assert!(split_cable_lines("a|").is_err());
@@ -997,5 +1139,96 @@ mod tests {
         };
         let err = layout_labels(&["X".into()], style, DESIGN_DPI, &[10]).unwrap_err();
         assert!(err.to_string().contains("does not fit"));
+    }
+
+    #[test]
+    fn fixed_font_size_changes_measured_width() {
+        let mut renderer = TextRenderer::new();
+        let texts = vec!["CBL-001".to_string()];
+        let style = CableStyle::Flag {
+            diameter_mm: 6.0,
+            slack_mm: 2.0,
+            length_mm: None,
+        };
+        let auto = layout_rendered(
+            &texts,
+            style,
+            DESIGN_DPI,
+            76,
+            "",
+            &mut renderer,
+            None,
+            None,
+            0.0,
+        )
+        .unwrap();
+        let fixed = layout_rendered(
+            &texts,
+            style,
+            DESIGN_DPI,
+            76,
+            "",
+            &mut renderer,
+            None,
+            Some(8.0),
+            0.0,
+        )
+        .unwrap();
+        assert!(fixed.iter().any(|element| matches!(
+            element,
+            LabelElement::Text {
+                font_size: Some(size),
+                ..
+            } if (*size - 8.0).abs() < f32::EPSILON
+        )));
+        let auto_bitmap = crate::document::render_elements(&auto, 76, "", 0, &mut renderer)
+            .unwrap()
+            .unwrap();
+        let fixed_bitmap = crate::document::render_elements(&fixed, 76, "", 0, &mut renderer)
+            .unwrap()
+            .unwrap();
+        assert_ne!(auto_bitmap.width(), fixed_bitmap.width());
+    }
+
+    #[test]
+    fn separation_brackets_each_label_and_the_cut_sits_between_them() {
+        let mut renderer = TextRenderer::new();
+        let elements = layout_rendered(
+            &["A".into(), "B".into()],
+            CableStyle::Flag {
+                diameter_mm: 6.0,
+                slack_mm: 2.0,
+                length_mm: None,
+            },
+            DESIGN_DPI,
+            76,
+            "",
+            &mut renderer,
+            None,
+            None,
+            1.0,
+        )
+        .unwrap();
+        let sep = mm_to_px(1.0, DESIGN_DPI);
+        let cut = elements
+            .iter()
+            .position(|element| matches!(element, LabelElement::CutMark))
+            .unwrap();
+        assert!(matches!(
+            elements.first(),
+            Some(LabelElement::Padding { pixels }) if *pixels == sep
+        ));
+        assert!(matches!(
+            elements.last(),
+            Some(LabelElement::Padding { pixels }) if *pixels == sep
+        ));
+        assert!(matches!(
+            elements[cut - 1],
+            LabelElement::Padding { pixels } if pixels == sep
+        ));
+        assert!(matches!(
+            elements[cut + 1],
+            LabelElement::Padding { pixels } if pixels == sep
+        ));
     }
 }

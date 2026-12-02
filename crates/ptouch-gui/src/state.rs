@@ -5,10 +5,44 @@
 
 use std::sync::mpsc;
 
-use ptouch_core::protocol::PrintQuality;
+use ptouch_core::protocol::{LeadingFeed, PrintQuality};
 use ptouch_render::bitmap::LabelBitmap;
+use ptouch_render::cable::LabelSeparator;
 
 pub use ptouch_render::document::LabelElement;
+
+/// Which kind of label the application is building.
+///
+/// Each mode prints with its own settings, so a plain label never inherits the
+/// cable-label cutting options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMode {
+    /// Free-form labels built from the toolbar elements.
+    #[default]
+    Normal,
+    /// Cable flag and wrap labels from the generator.
+    Cable,
+}
+
+/// Table import for plain labels in Normal mode.
+pub struct PlainTableForm {
+    /// Pasted table text. Tabs, semicolons, or commas separate columns.
+    pub table: String,
+    /// Drop the first non-empty row of `table`.
+    pub header: bool,
+    /// What goes between two labels: a dashed mark or a real cut.
+    pub separator: LabelSeparator,
+}
+
+impl Default for PlainTableForm {
+    fn default() -> Self {
+        Self {
+            table: String::new(),
+            header: true,
+            separator: LabelSeparator::default(),
+        }
+    }
+}
 
 /// Cable label shape selected in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +75,11 @@ pub struct CableForm {
     /// Cut the tape after every cable label. When false, labels stay one strip
     /// and the dashed mark shows where to cut by hand.
     pub cut_between: bool,
+    /// Blank millimetres before the first text and after the second, on each
+    /// label. The cut comes after that trailing space. Zero removes it.
+    pub separation_mm: f64,
+    /// Point size used when generating cable labels. `None` fits the tape.
+    pub font_size: Option<f32>,
     /// One label per line. `|` separates lines of the same label.
     pub list: String,
     pub source: CableSource,
@@ -73,6 +112,8 @@ impl Default for CableForm {
             overlap_mm: 10.0,
             fixed_length: false,
             cut_between: true,
+            separation_mm: 1.0,
+            font_size: None,
             list: "CBL-001".to_string(),
             source: CableSource::List,
             table: String::new(),
@@ -134,6 +175,9 @@ pub enum PrinterCommand {
         chain_print: bool,
         auto_cut: bool,
         cut_between: bool,
+        /// Blank tape fed before the raster. Normal labels use the minimum;
+        /// cable labels carry their own spacing and omit `ESC i d`.
+        leading: LeadingFeed,
         quality: PrintQuality,
         target: PrinterTarget,
     },
@@ -235,6 +279,10 @@ pub struct AppState {
     pub print_quality: PrintQuality,
     /// Channel sender for commands to the printer worker thread.
     pub printer_cmd_tx: Option<mpsc::Sender<PrinterCommand>>,
+    /// Normal or cable label mode.
+    pub mode: AppMode,
+    /// Table import for plain labels.
+    pub plain_table: PlainTableForm,
     /// Cable flag / wrap generator.
     pub cable: CableForm,
 }
@@ -272,6 +320,8 @@ impl Default for AppState {
             printer_quality_modes: false,
             print_quality: PrintQuality::Standard,
             printer_cmd_tx: None,
+            mode: AppMode::default(),
+            plain_table: PlainTableForm::default(),
             cable: CableForm::default(),
         }
     }

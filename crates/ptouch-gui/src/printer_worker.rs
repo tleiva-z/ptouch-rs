@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use log::{error, info};
 use ptouch_core::device::DeviceFlags;
-use ptouch_core::protocol::PrintQuality;
+use ptouch_core::protocol::{LeadingFeed, PrintQuality};
 use ptouch_core::transport::PtouchDevice;
 
 use crate::state::{PrinterCommand, PrinterEvent, PrinterResponse, PrinterTarget};
@@ -41,6 +41,7 @@ pub fn printer_worker(
                 chain_print,
                 auto_cut,
                 cut_between,
+                leading,
                 quality,
                 target,
             }) => {
@@ -53,6 +54,7 @@ pub fn printer_worker(
                     chain_print,
                     auto_cut,
                     cut_between,
+                    leading,
                     quality,
                 );
             }
@@ -173,6 +175,7 @@ fn parse_bluetooth_status(output: &str) -> Result<PrinterResponse, String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn do_print(
     target: &PrinterTarget,
     tx: &mpsc::Sender<PrinterEvent>,
@@ -181,10 +184,13 @@ fn do_print(
     chain_print: bool,
     auto_cut: bool,
     cut_between: bool,
+    leading: LeadingFeed,
     quality: PrintQuality,
 ) {
     let result = match target {
-        PrinterTarget::Usb => print_usb(pages, chain_print, auto_cut, cut_between, quality),
+        PrinterTarget::Usb => {
+            print_usb(pages, chain_print, auto_cut, cut_between, leading, quality)
+        }
         #[cfg(any(target_os = "macos", test))]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, pages),
     };
@@ -203,13 +209,21 @@ fn print_usb(
     chain_print: bool,
     auto_cut: bool,
     cut_between: bool,
+    leading: LeadingFeed,
     quality: PrintQuality,
 ) -> Result<(), String> {
     let mut dev = PtouchDevice::open_first().map_err(|e| format!("Connect error: {e}"))?;
     dev.init().map_err(|e| format!("Init error: {e}"))?;
     let page_refs: Vec<&[Vec<u8>]> = pages.iter().map(Vec::as_slice).collect();
     let result = dev
-        .print_pages(&page_refs, chain_print, auto_cut, quality, cut_between)
+        .print_pages(
+            &page_refs,
+            chain_print,
+            auto_cut,
+            quality,
+            cut_between,
+            leading,
+        )
         .map_err(|e| format!("Print error: {e}"));
     let _ = dev.close();
     result

@@ -301,15 +301,22 @@ impl<T: Transport> PrinterSession<T> {
         precut: bool,
         quality: protocol::PrintQuality,
     ) -> Result<()> {
-        self.print_pages(&[lines], chain_print, precut, quality, false)
+        self.print_pages(
+            &[lines],
+            chain_print,
+            precut,
+            quality,
+            false,
+            protocol::LeadingFeed::Minimum,
+        )
     }
 
     /// Print several labels as separate pages of one job.
     ///
-    /// `cut_between` ends every page with the eject-and-cut command. A form
-    /// feed between pages does not cut on printers such as the PT-D600, so the
-    /// labels would come out as one strip. Without `cut_between`, only the last
-    /// page ejects and the earlier pages stay chained.
+    /// `cut_between` turns on auto-cut and ends each page with a form feed, so
+    /// the cut falls at the end of that label. Ejecting every page feeds the
+    /// head-to-cutter gap and leaves a long blank between labels. The last page
+    /// still ejects when `chain_print` is false.
     pub fn print_pages(
         &mut self,
         pages: &[&[Vec<u8>]],
@@ -317,6 +324,7 @@ impl<T: Transport> PrinterSession<T> {
         precut: bool,
         quality: protocol::PrintQuality,
         cut_between: bool,
+        leading: protocol::LeadingFeed,
     ) -> Result<()> {
         if pages.is_empty() {
             return Ok(());
@@ -332,34 +340,39 @@ impl<T: Transport> PrinterSession<T> {
             ));
         }
 
-        let separate_cuts = cut_between && pages.len() > 1;
+        let margin_dots = match leading {
+            protocol::LeadingFeed::Minimum => feed_margin_dots(&self.profile),
+            protocol::LeadingFeed::Dots(dots) => dots,
+        };
+        // Auto-cut lets a form feed cut at the end of the raster. Ejecting every
+        // label with 0x1A feeds the head-to-cutter gap, about 24 mm, between
+        // labels. Only the last page ejects, and only when chaining is off.
+        let force_precut = cut_between;
         for (index, lines) in pages.iter().enumerate() {
             let more_pages = index + 1 < pages.len();
-            if separate_cuts {
-                // 0x1A after every label. The completion read waits until this
-                // cut is underway before the next label is sent.
-                self.print_one_page(lines, false, precut, quality, false)?;
-            } else {
-                self.print_one_page(lines, chain_print, precut, quality, more_pages)?;
-                if more_pages && self.profile.dialect != Dialect::P300Bt {
-                    self.wait_for_next_page()?;
-                }
+            let opts = protocol::JobOptions {
+                media_width: 0,
+                chain_print,
+                precut,
+                quality,
+                more_pages,
+                margin_dots,
+                force_precut,
+            };
+            self.print_one_page(lines, opts)?;
+            if more_pages && self.profile.dialect != Dialect::P300Bt {
+                self.wait_for_next_page()?;
             }
         }
         Ok(())
     }
 
-    fn print_one_page(
-        &mut self,
-        lines: &[Vec<u8>],
-        chain_print: bool,
-        precut: bool,
-        quality: protocol::PrintQuality,
-        more_pages: bool,
-    ) -> Result<()> {
+    /// Send one page. `opts.media_width` is filled in from the printer status.
+    fn print_one_page(&mut self, lines: &[Vec<u8>], opts: protocol::JobOptions) -> Result<()> {
+        let more_pages = opts.more_pages;
         if self.profile.dialect == Dialect::P300Bt {
             let status = self.status.as_ref().ok_or(PtouchError::NotInitialized)?;
-            let job = p300bt::build_print_job(lines, status, chain_print || more_pages)?;
+            let job = p300bt::build_print_job(lines, status, opts.chain_print || more_pages)?;
             let result = self
                 .send_job(job)
                 .and_then(|_| self.receive_p300bt_completion());
@@ -371,11 +384,7 @@ impl<T: Transport> PrinterSession<T> {
 
         let opts = protocol::JobOptions {
             media_width: self.status.as_ref().map_or(0, |s| s.media_width),
-            chain_print,
-            precut,
-            quality,
-            more_pages,
-            margin_dots: feed_margin_dots(&self.profile),
+            ..opts
         };
 
         let job = protocol::build_print_job(lines, self.profile.flags, &opts);
@@ -1056,6 +1065,7 @@ mod tests {
                 false,
                 protocol::PrintQuality::Standard,
                 false,
+                protocol::LeadingFeed::Minimum,
             )
             .unwrap();
         let writes = session.transport.writes.borrow();
@@ -1079,24 +1089,95 @@ mod tests {
         session.init().unwrap();
         session.transport.writes.borrow_mut().clear();
         session.transport.reads.borrow_mut().clear();
+        session
+            .transport
+            .reads
+            .borrow_mut()
+            .push_back(status_packet(0x06, 0x00).to_vec());
         let first = vec![vec![0x11; 16]];
         let second = vec![vec![0x22; 16]];
         session
             .print_pages(
                 &[&first, &second],
-                true,
+                false,
                 false,
                 protocol::PrintQuality::Standard,
                 true,
+                protocol::LeadingFeed::Minimum,
             )
             .unwrap();
         let writes = session.transport.writes.borrow();
-        let ejects = writes
-            .iter()
-            .filter(|chunk| chunk.as_slice() == [0x1a])
-            .count();
-        assert_eq!(ejects, 2);
-        assert!(writes.iter().all(|chunk| chunk.as_slice() != [0x0c]));
+        let form_feed = writes.iter().position(|chunk| chunk.as_slice() == [0x0c]);
+        let eject = writes.iter().rposition(|chunk| chunk.as_slice() == [0x1a]);
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|chunk| chunk.as_slice() == [0x1a])
+                .count(),
+            1
+        );
+        assert!(form_feed.is_some());
+        assert!(eject.is_some());
+        assert!(form_feed.unwrap() < eject.unwrap());
+        assert!(
+            writes
+                .iter()
+                .any(|chunk| chunk.as_slice() == [0x1b, 0x69, 0x4d, 0x40])
+        );
+    }
+
+    #[test]
+    fn one_millimetre_separation_is_seven_dots_and_requests_auto_cut() {
+        let mut session = usb_session(DeviceFlags::RASTER_PACKBITS);
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+        session.transport.reads.borrow_mut().clear();
+        session
+            .transport
+            .reads
+            .borrow_mut()
+            .push_back(status_packet(0x06, 0x00).to_vec());
+        let page = vec![vec![0x11; 16]];
+        let dots = protocol::separation_margin_dots(1.0, session.profile.dpi);
+        session
+            .print_pages(
+                &[&page, &page],
+                false,
+                false,
+                protocol::PrintQuality::Standard,
+                true,
+                protocol::LeadingFeed::Dots(dots),
+            )
+            .unwrap();
+        let writes = session.transport.writes.borrow();
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|chunk| chunk.as_slice() == [0x1b, 0x69, 0x64, 0x07, 0x00])
+                .count(),
+            2
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|chunk| chunk.as_slice() == [0x1b, 0x69, 0x4d, 0x40])
+                .count(),
+            2
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|chunk| chunk.as_slice() == [0x0c])
+                .count(),
+            1
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|chunk| chunk.as_slice() == [0x1a])
+                .count(),
+            1
+        );
     }
 
     #[test]

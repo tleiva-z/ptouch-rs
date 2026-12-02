@@ -75,9 +75,14 @@ pub fn show_properties(ui: &mut egui::Ui, state: &mut AppState) {
             );
         }
         LabelElement::CutMark => {
-            ui.label("Cut Mark");
+            ui.label("Marca de corte");
             ui.add_space(4.0);
-            ui.label("No editable properties.");
+            ui.label("Línea punteada para cortar a mano.");
+        }
+        LabelElement::Cut => {
+            ui.label("Cortar");
+            ui.add_space(4.0);
+            ui.label("La impresora corta aquí. No se imprime.");
         }
         LabelElement::FoldMark => {
             ui.label("Mitad");

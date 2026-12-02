@@ -79,6 +79,16 @@ pub fn show_cables(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         ui.label("Sale una sola tira. La línea punteada marca dónde cortar.");
     }
+    ui.horizontal(|ui| {
+        ui.label("Separación");
+        ui.add(
+            egui::DragValue::new(&mut state.cable.separation_mm)
+                .speed(0.1)
+                .range(0.0..=30.0)
+                .suffix(" mm"),
+        );
+    });
+    ui.label("Espacio mínimo, texto, hueco del cable, texto, espacio mínimo y corte.");
 
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.cable.source, CableSource::List, "Lista");
@@ -194,6 +204,18 @@ pub fn show_cables(ui: &mut egui::Ui, state: &mut AppState) {
     }
 
     ui.add_space(4.0);
+    let mut auto_font = state.cable.font_size.is_none();
+    if ui.checkbox(&mut auto_font, "Tamaño automático").changed() {
+        state.cable.font_size = if auto_font { None } else { Some(24.0) };
+    }
+    if let Some(size) = &mut state.cable.font_size {
+        ui.horizontal(|ui| {
+            ui.label("Letra");
+            ui.add(egui::DragValue::new(size).speed(0.5).range(4.0..=200.0));
+        });
+    }
+
+    ui.add_space(4.0);
     if ui.button("Generar etiquetas").clicked() {
         generate(state);
     }
@@ -286,6 +308,8 @@ fn generate(state: &mut AppState) {
         &state.font_name,
         &mut renderer,
         line_heights,
+        state.cable.font_size,
+        state.cable.separation_mm,
     ) {
         Ok(elements) => {
             let count = texts.len();
@@ -317,19 +341,25 @@ fn sequence_label(id: &str, line_count: usize, id_line: u8, fixed_lines: &[Strin
 }
 
 fn open_table(state: &mut AppState) {
+    match pick_table_text() {
+        Ok(Some(text)) => state.cable.table = text,
+        Ok(None) => {}
+        Err(err) => state.status_message = err,
+    }
+}
+
+/// Ask for an Excel, CSV or TSV file and return its rows as tab-separated
+/// text. `Ok(None)` means the dialog was cancelled.
+pub fn pick_table_text() -> Result<Option<String>, String> {
     let Some(path) = rfd::FileDialog::new()
         .add_filter("Tabla", &["xlsx", "csv", "tsv"])
         .pick_file()
     else {
-        return;
+        return Ok(None);
     };
-    match load_table_text(&path) {
-        Ok(text) => state.cable.table = text,
-        Err(err) => {
-            error!("No se pudo abrir la tabla: {err}");
-            state.status_message = err;
-        }
-    }
+    load_table_text(&path).map(Some).inspect_err(|err| {
+        error!("No se pudo abrir la tabla: {err}");
+    })
 }
 
 fn load_table_text(path: &Path) -> Result<String, String> {

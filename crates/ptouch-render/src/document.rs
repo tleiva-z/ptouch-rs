@@ -228,8 +228,11 @@ pub enum LabelElement {
         #[serde(default)]
         flip_v: bool,
     },
-    /// A cut mark separator.
+    /// A dashed line printed on the tape to cut by hand.
     CutMark,
+    /// A real cut: the printer cuts here. It splits the job into pages and is
+    /// not printed. The preview shows it as a solid line.
+    Cut,
     /// A one-pixel dotted line across the tape. Used as the fold guide in the
     /// middle of a cable flag.
     FoldMark,
@@ -286,7 +289,8 @@ impl LabelElement {
                     .unwrap_or_else(|| "embedded".to_string());
                 format!("Image: {}", name)
             }
-            LabelElement::CutMark => "Cut Mark".to_string(),
+            LabelElement::CutMark => "Marca de corte".to_string(),
+            LabelElement::Cut => "Cortar".to_string(),
             LabelElement::FoldMark => "Mitad".to_string(),
             LabelElement::Padding { pixels } => format!("Padding: {} px", pixels),
         }
@@ -301,15 +305,29 @@ struct FontSettings<'a> {
     margin: u32,
 }
 
-/// Split a strip into printer pages at each cut mark.
+/// Split a strip into printer pages at each cut mark and each cut.
 ///
-/// The cut mark itself is not part of either page. The printer cuts between
+/// The separator itself is not part of either page. The printer cuts between
 /// pages instead of drawing the dashed line into one long raster.
 pub fn split_at_cut_marks(elements: &[LabelElement]) -> Vec<&[LabelElement]> {
+    split_pages(elements, true)
+}
+
+/// Split a strip into printer pages.
+///
+/// A [`LabelElement::Cut`] always starts a new page. A
+/// [`LabelElement::CutMark`] only does when `split_on_mark` is true; otherwise
+/// it stays in the page and prints as a dashed line. Empty pages are dropped.
+pub fn split_pages(elements: &[LabelElement], split_on_mark: bool) -> Vec<&[LabelElement]> {
     let mut pages = Vec::new();
     let mut start = 0;
     for (index, element) in elements.iter().enumerate() {
-        if matches!(element, LabelElement::CutMark) {
+        let separator = match element {
+            LabelElement::Cut => true,
+            LabelElement::CutMark => split_on_mark,
+            _ => false,
+        };
+        if separator {
             if start < index {
                 pages.push(&elements[start..index]);
             }
@@ -380,6 +398,7 @@ pub fn render_elements(
                 None => continue,
             },
             LabelElement::CutMark => compose::cutmark(tape_width_px),
+            LabelElement::Cut => compose::cut_line(tape_width_px),
             LabelElement::FoldMark => compose::fold_mark(tape_width_px),
             LabelElement::Padding { pixels } => compose::padding(tape_width_px, *pixels),
         };
@@ -557,6 +576,63 @@ mod tests {
                 .all(|element| !matches!(element, LabelElement::CutMark))
         }));
         assert!(matches!(pages[1], [LabelElement::Padding { pixels: 8 }]));
+    }
+
+    #[test]
+    fn cut_always_splits_but_a_mark_only_when_asked() {
+        let elements = vec![
+            LabelElement::Padding { pixels: 4 },
+            LabelElement::CutMark,
+            LabelElement::Padding { pixels: 8 },
+            LabelElement::Cut,
+            LabelElement::Padding { pixels: 2 },
+        ];
+
+        let by_cut = split_pages(&elements, false);
+        assert_eq!(by_cut.len(), 2);
+        assert!(matches!(by_cut[0][1], LabelElement::CutMark));
+        assert!(matches!(by_cut[1], [LabelElement::Padding { pixels: 2 }]));
+
+        let by_both = split_pages(&elements, true);
+        assert_eq!(by_both.len(), 3);
+        assert!(by_both.iter().all(|page| {
+            page.iter()
+                .all(|e| !matches!(e, LabelElement::Cut | LabelElement::CutMark))
+        }));
+
+        // A cut at the end adds no empty page.
+        let trailing = vec![LabelElement::Padding { pixels: 4 }, LabelElement::Cut];
+        assert_eq!(split_pages(&trailing, false).len(), 1);
+    }
+
+    #[test]
+    fn cut_previews_as_a_solid_line() {
+        let mut renderer = TextRenderer::new();
+        let elements = vec![LabelElement::Padding { pixels: 3 }, LabelElement::Cut];
+        let bmp = render_elements(&elements, 8, "", 0, &mut renderer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bmp.width(), 4);
+        assert!((0..8).all(|y| bmp.get_pixel(3, y)));
+        assert!((0..8).all(|y| !bmp.get_pixel(2, y)));
+    }
+
+    #[test]
+    fn cut_serializes_as_a_tagged_table() {
+        let doc = LabelDocument {
+            version: DOCUMENT_VERSION,
+            tape_width_mm: 12,
+            dpi: 180,
+            font_name: "DejaVuSans".into(),
+            font_margin: 0,
+            flip_h: false,
+            flip_v: false,
+            elements: vec![LabelElement::Cut],
+        };
+        let text = doc.to_toml_string().unwrap();
+        assert!(text.contains("type = \"cut\""));
+        let parsed = LabelDocument::from_toml_str(&text).unwrap();
+        assert!(matches!(parsed.elements[0], LabelElement::Cut));
     }
 
     /// Encode a solid black image of the given size as PNG bytes.

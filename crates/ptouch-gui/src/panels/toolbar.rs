@@ -11,7 +11,9 @@ use ptouch_render::document::{self, LabelDocument};
 use ptouch_render::raster;
 use ptouch_render::text::{TextAlign, TextRenderer};
 
-use crate::state::{AppState, LabelElement, PrinterCommand};
+use ptouch_core::protocol::LeadingFeed;
+
+use crate::state::{AppMode, AppState, LabelElement, PrinterCommand};
 
 /// Render the top toolbar.
 pub fn show_toolbar(ui: &mut egui::Ui, state: &mut AppState) {
@@ -58,11 +60,26 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &mut AppState) {
             }
         }
 
-        if ui.button("Cut Mark").clicked() {
+        if ui
+            .button("Marca de corte")
+            .on_hover_text("Línea punteada impresa para cortar a mano")
+            .clicked()
+        {
             state.elements.push(LabelElement::CutMark);
             state.selected_element = Some(state.elements.len() - 1);
             state.mark_dirty();
             info!("Added cut mark");
+        }
+
+        if ui
+            .button("Cortar")
+            .on_hover_text("La impresora corta en este punto")
+            .clicked()
+        {
+            state.elements.push(LabelElement::Cut);
+            state.selected_element = Some(state.elements.len() - 1);
+            state.mark_dirty();
+            info!("Added cut element");
         }
 
         if ui.button("Padding").clicked() {
@@ -85,24 +102,26 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &mut AppState) {
         {
             let chain_print = !state.auto_cut;
             let auto_cut = state.auto_cut;
-            let cut_between = state.cable.cut_between;
-            match raster_pages(state) {
-                Ok(pages) => {
-                    let count = pages.len();
+            match print_job(state) {
+                Ok(job) => {
+                    let count = job.pages.len();
                     if let Some(ref tx) = state.printer_cmd_tx {
                         let _ = tx.send(PrinterCommand::Print {
-                            pages,
+                            pages: job.pages,
                             chain_print,
                             auto_cut,
-                            cut_between,
+                            cut_between: job.cut_between,
+                            leading: job.leading,
                             quality: state.print_quality,
                             target: state.printer_target.clone(),
                         });
                         state.operation_in_progress = true;
-                        state.status_message = if count > 1 {
-                            format!("Imprimiendo {count} etiquetas...")
-                        } else {
-                            "Printing...".to_string()
+                        state.status_message = match (job.warning, count) {
+                            (Some(warning), _) => format!("Imprimiendo... {warning}"),
+                            (None, count) if count > 1 => {
+                                format!("Imprimiendo {count} etiquetas...")
+                            }
+                            (None, _) => "Printing...".to_string(),
                         };
                     }
                 }
@@ -142,28 +161,40 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &mut AppState) {
     });
 }
 
-/// Render the print job.
+/// Longest page that printed reliably on the PT-D600. Longer labels were cut
+/// short, so the toolbar warns about them.
+const LONG_LABEL_MM: f64 = 73.0;
+
+/// A rendered print job and the settings that go with the current mode.
+struct PrintJob {
+    /// One raster per page.
+    pages: Vec<Vec<Vec<u8>>>,
+    /// Eject and cut after every page.
+    cut_between: bool,
+    /// Blank tape fed before the raster.
+    leading: LeadingFeed,
+    /// Note about the job, shown with the status message.
+    warning: Option<String>,
+}
+
+/// Render the print job for the current mode.
 ///
-/// With automatic cutting, each stretch between cut marks is its own page and
-/// the dashed mark is not printed. Without it, the whole preview is one strip
-/// and the dashed mark stays on the tape.
-fn raster_pages(state: &AppState) -> Result<Vec<Vec<Vec<u8>>>, String> {
-    if !state.cable.cut_between {
-        let bitmap = state
-            .preview_bitmap
-            .as_ref()
-            .ok_or_else(|| "No hay etiquetas para imprimir".to_string())?;
-        return Ok(vec![raster::bitmap_to_raster_lines(
-            bitmap,
-            state.printer_max_px,
-        )]);
-    }
-    let slices = document::split_at_cut_marks(&state.elements);
+/// A [`LabelElement::Cut`] always starts a new page and is not printed.
+/// - **Normal:** a `CutMark` stays on the tape as a dashed line. One page is a
+///   plain job with the default leading feed; several pages cut between each.
+/// - **Cable:** with automatic cutting each `CutMark` is also a page break and
+///   the dashed line is not printed. The spacing is already in the label, so no
+///   leading feed is added.
+fn print_job(state: &AppState) -> Result<PrintJob, String> {
+    let cable = state.mode == AppMode::Cable;
+    let split_on_mark = cable && state.cable.cut_between;
+    let slices = document::split_pages(&state.elements, split_on_mark);
     if slices.is_empty() {
         return Err("No hay etiquetas para imprimir".to_string());
     }
     let mut renderer = TextRenderer::new();
     let mut pages = Vec::with_capacity(slices.len());
+    let mut longest_px = 0;
     for elements in slices {
         let Some(bitmap) = document::render_elements(
             elements,
@@ -177,6 +208,7 @@ fn raster_pages(state: &AppState) -> Result<Vec<Vec<Vec<u8>>>, String> {
             continue;
         };
         let bitmap = bitmap.mirrored(state.overall_flip_h, state.overall_flip_v);
+        longest_px = longest_px.max(bitmap.width());
         pages.push(raster::bitmap_to_raster_lines(
             &bitmap,
             state.printer_max_px,
@@ -185,7 +217,26 @@ fn raster_pages(state: &AppState) -> Result<Vec<Vec<Vec<u8>>>, String> {
     if pages.is_empty() {
         return Err("No hay etiquetas para imprimir".to_string());
     }
-    Ok(pages)
+
+    let several = pages.len() > 1;
+    let (cut_between, leading) = if cable {
+        (state.cable.cut_between || several, LeadingFeed::Dots(None))
+    } else {
+        (several, LeadingFeed::Minimum)
+    };
+    let longest_mm = f64::from(longest_px) / f64::from(state.printer_dpi.max(1)) * 25.4;
+    let warning = (!cable && longest_mm > LONG_LABEL_MM).then(|| {
+        format!(
+            "Una tira mide {longest_mm:.0} mm y puede salir cortada. \
+             Usa Cortar para partirla, una fuente menor o un texto más corto."
+        )
+    });
+    Ok(PrintJob {
+        pages,
+        cut_between,
+        leading,
+        warning,
+    })
 }
 
 /// Save the current design to a `.ptl` layout file (TOML with embedded images).
@@ -369,6 +420,94 @@ mod tests {
                     .all(|line| line[..4].iter().chain(&line[12..]).all(|&byte| byte == 0))
             );
         }
+    }
+
+    fn blank(pixels: u32) -> LabelElement {
+        LabelElement::Padding { pixels }
+    }
+
+    fn state_with(mode: AppMode, elements: Vec<LabelElement>) -> AppState {
+        AppState {
+            mode,
+            elements,
+            printer_max_px: 128,
+            tape_width_px: 76,
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn normal_label_prints_as_one_plain_job() {
+        // A dashed mark is only drawn in Normal mode, it never splits the job.
+        let state = state_with(AppMode::Normal, vec![blank(10), LabelElement::CutMark]);
+        let job = print_job(&state).unwrap();
+        assert_eq!(job.pages.len(), 1);
+        assert_eq!(job.pages[0].len(), 19);
+        assert!(!job.cut_between);
+        assert_eq!(job.leading, LeadingFeed::Minimum);
+        assert!(job.warning.is_none());
+    }
+
+    #[test]
+    fn normal_cut_splits_pages_and_cuts_between_them() {
+        let state = state_with(
+            AppMode::Normal,
+            vec![blank(10), LabelElement::Cut, blank(6)],
+        );
+        let job = print_job(&state).unwrap();
+        assert_eq!(job.pages.len(), 2);
+        assert_eq!(job.pages[0].len(), 10);
+        assert_eq!(job.pages[1].len(), 6);
+        assert!(job.cut_between);
+        assert_eq!(job.leading, LeadingFeed::Minimum);
+    }
+
+    #[test]
+    fn normal_cut_at_the_end_is_not_an_extra_page() {
+        let state = state_with(AppMode::Normal, vec![blank(10), LabelElement::Cut]);
+        let job = print_job(&state).unwrap();
+        assert_eq!(job.pages.len(), 1);
+        assert!(!job.cut_between);
+    }
+
+    #[test]
+    fn cable_mark_splits_pages_and_keeps_its_own_spacing() {
+        let state = state_with(
+            AppMode::Cable,
+            vec![blank(10), LabelElement::CutMark, blank(6)],
+        );
+        let job = print_job(&state).unwrap();
+        assert_eq!(job.pages.len(), 2);
+        assert!(job.cut_between);
+        assert_eq!(job.leading, LeadingFeed::Dots(None));
+        assert!(job.warning.is_none());
+    }
+
+    #[test]
+    fn cable_without_auto_cut_keeps_the_dashed_mark() {
+        let mut state = state_with(
+            AppMode::Cable,
+            vec![blank(10), LabelElement::CutMark, blank(6)],
+        );
+        state.cable.cut_between = false;
+        let job = print_job(&state).unwrap();
+        assert_eq!(job.pages.len(), 1);
+        assert_eq!(job.pages[0].len(), 25);
+        assert!(!job.cut_between);
+    }
+
+    #[test]
+    fn long_normal_label_warns() {
+        // 600 px at 180 dpi is about 85 mm.
+        let state = state_with(AppMode::Normal, vec![blank(600)]);
+        let job = print_job(&state).unwrap();
+        assert!(job.warning.unwrap().contains("85 mm"));
+    }
+
+    #[test]
+    fn empty_label_is_an_error() {
+        assert!(print_job(&state_with(AppMode::Normal, vec![])).is_err());
+        assert!(print_job(&state_with(AppMode::Normal, vec![LabelElement::Cut])).is_err());
     }
 
     #[test]

@@ -122,7 +122,15 @@ ptouch-gui
 ```
 
 - Live label preview with zoom
+- Normal / Cable mode selector. Cable mode adds the flag and wrap generator;
+  Normal mode prints plain labels with the default settings
+- Table import in Normal mode (paste, CSV, or Excel): each row is a label and
+  each column a text line, with a choice between a dashed cut mark or a real
+  cut between labels
 - Add/edit/reorder text, images, cut marks, padding
+- Two kinds of cut: **Marca de corte** prints a dashed line to cut by hand,
+  and **Cortar** makes the printer cut at that point (the preview shows it as a
+  solid line that is not printed)
 - Free-angle text rotation with auto font sizing
 - Mirror the whole label or a single element (horizontal/vertical)
 - Tape width selection
